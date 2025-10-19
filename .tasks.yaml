@@ -1,0 +1,182 @@
+version: "1.0"
+
+tasks:
+# ─────────────────────────────
+# 🏁 Sprint 1: Project Setup & Authentication
+# ─────────────────────────────
+  - id: setup-project
+    title: Initialize Flutter Project
+    description: Create base Flutter project and setup Firebase
+    prompt: |
+      Create a new Flutter project named "GameNite".
+      Configure folder structure:
+        lib/
+          core/
+          features/
+          widgets/
+      Add and configure dependencies:
+        - firebase_core
+        - firebase_auth
+        - cloud_firestore
+        - firebase_messaging
+        - google_sign_in
+        - sign_in_with_apple
+        - flutter_bloc
+        - go_router
+        - provider
+      Initialize Firebase for Android and iOS.
+
+  - id: auth
+    title: Authentication (Email, Google, Apple)
+    depends_on: [setup-project]
+    description: Implement Firebase authentication with email, Google, and Apple.
+    prompt: |
+      Implement a Firebase Authentication service.
+      Add login, registration, and password reset screens using Flutter Bloc.
+      Support:
+        - Email/Password
+        - Google Sign-In
+        - Apple Sign-In
+      On successful login, route to the home screen.
+
+  - id: firestore-setup
+    title: Firestore Setup
+    depends_on: [auth]
+    description: Define and secure Firestore collections.
+    prompt: |
+      Define Firestore structure:
+        users/{userId}
+        game_nights/{nightId}
+        games/{gameId}
+      Configure Firestore security rules:
+        - Users can read/write their own data
+        - Game night admins can manage members and games
+        - Others read-only access to game nights they’re invited to
+
+# ─────────────────────────────
+# 👤 Sprint 2: Profiles & Invitations
+# ─────────────────────────────
+  - id: profile-management
+    title: Profile Management
+    depends_on: [firestore-setup]
+    description: Allow users to edit avatars and view profiles.
+    prompt: |
+      Implement Profile screen where users can:
+        - Edit avatar (choose preset or upload)
+        - Edit display name
+        - View static username (non-editable)
+      Store avatars in Firebase Storage.
+      Sync user changes to Firestore.
+
+  - id: invitations
+    title: Game Night Invitations
+    depends_on: [profile-management]
+    description: Allow users to invite others to a game night.
+    prompt: |
+      Add invitation feature:
+        - Admin can invite users by email or username
+        - Invited users get push notifications
+        - Members can accept or decline
+        - Accepted users are added as permanent members of recurring game nights
+
+# ─────────────────────────────
+# 🗓️ Sprint 3: Game Nights & Scheduling
+# ─────────────────────────────
+  - id: game-night-model
+    title: Game Night Model
+    depends_on: [invitations]
+    description: Define the game night data model.
+    prompt: |
+      Create Firestore model for game_night:
+        id, name, adminId, schedule (cron-like), baseLocation, members[], events[]
+      Create a GameNightRepository with methods:
+        - createGameNight()
+        - updateGameNight()
+        - getUserGameNights()
+        - addMember()
+        - removeMember()
+
+  - id: game-night-ui
+    title: Game Night Creation UI
+    depends_on: [game-night-model]
+    description: Create UI for scheduling recurring game nights.
+    prompt: |
+      Build UI for creating and editing game nights.
+      Admin can set:
+        - Recurring schedule (e.g. Every Saturday 7PM)
+        - Default location
+        - Members list
+      Include conflict warning when time overlaps with another game night.
+
+  - id: event-approval
+    title: Event Approval & Notifications
+    depends_on: [game-night-ui]
+    description: Allow admins to approve events before notifying members.
+    prompt: |
+      When new game night date is generated, mark it as "Pending Approval".
+      Admin can adjust location and time, then tap "Approve & Notify".
+      Use Firebase Cloud Messaging (FCM) to send push notifications to all members.
+
+# ─────────────────────────────
+# 🎮 Sprint 4: Game Library & Rules
+# ─────────────────────────────
+  - id: personal-game-library
+    title: Personal Game Library
+    depends_on: [event-approval]
+    description: Allow users to maintain their own game library.
+    prompt: |
+      Implement user-owned game library under Firestore: users/{userId}/games/{gameId}.
+      Allow:
+        - Adding games with title, image, description, ownerId
+        - Uploading rulebook photos
+        - Sharing a game to a Game Night (creates a reference in game_nights/{id}/games)
+      Show who owns each game in the game night.
+
+  - id: rulebook-viewer
+    title: Rulebook Viewer
+    depends_on: [personal-game-library]
+    description: Allow members to view and listen to rulebooks.
+    prompt: |
+      Display uploaded rulebook photos in a carousel.
+      Use GPT-4o to summarize game rules.
+      Use ElevenLabs API to generate and play back audio narration.
+      Cache audio summaries locally for offline playback.
+
+# ─────────────────────────────
+# 💬 Sprint 5: AI Chat & Notifications
+# ─────────────────────────────
+  - id: ai-chat
+    title: AI Chat Assistant
+    depends_on: [rulebook-viewer]
+    description: Add in-game AI chat for help and fun interactions.
+    prompt: |
+      Create shared event chat for all members.
+      Use GPT-4o as the AI assistant.
+      Messages:
+        - Are visible to all event members
+        - Are stored under events/{eventId}/chat/
+      Display as chat bubbles (member vs AI).
+      Maintain session context for each event.
+
+  - id: push-notifications
+    title: Push Notifications
+    depends_on: [ai-chat]
+    description: Notify users of event changes and chat updates.
+    prompt: |
+      Integrate FCM push notifications.
+      Notify when:
+        - Admin approves event
+        - Chat messages are added
+        - Game changes occur
+      Ensure notifications open the correct event in the app.
+
+  - id: leaderboard
+    title: Leaderboard & Fun Stats
+    depends_on: [push-notifications]
+    description: Add fun competitive stats for each game night.
+    prompt: |
+      Implement leaderboard per game night.
+      Track winners and scores manually entered by admin.
+      Calculate “fun” stats like win streaks and participation rates.
+      Store leaderboard under game_nights/{id}/leaderboard.
+

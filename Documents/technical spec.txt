@@ -1,0 +1,631 @@
+Nice — I’ll build a **detailed technical specification** you can hand to an engineer or use to implement the app yourself. I include the Firestore data model with example documents, Cloud Functions (API surface + pseudocode), security rules, AI pipeline prompts, Flutter client considerations, background job logic, probability algorithm, storage layout, testing/acceptance criteria, and operational notes (monitoring, cost-control, backups).
+
+I’ll organize it so you can jump to whatever part you need.
+
+# Technical specification — **Game Night** (end-to-end)
+
+---
+
+# 1. High-level architecture
+
+* **Mobile client:** Flutter (single codebase for Android & iOS).
+  Key packages: `firebase_core`, `firebase_auth`, `cloud_firestore`, `firebase_storage`, `firebase_messaging`, `http` / `dio`, `sqflite` (local cache), `image_picker`, `permission_handler`, `audio_players`.
+* **Backend / serverless:** Firebase Cloud Functions (Node.js / TypeScript). Functions handle AI calls (OpenAI GPT-4o/turbo), ElevenLabs TTS, OCR (Google Cloud Vision or third-party OCR), probability selection, event approval, and FCM sends.
+* **DB:** Firestore (document DB).
+* **File storage:** Firebase Cloud Storage (images, audio).
+* **Push:** FCM (Android) + APNs via Firebase (iOS).
+* **Secrets:** OpenAI and ElevenLabs keys stored in Cloud Functions environment config (not in client).
+* **Optional:** Google Cloud Vision for OCR if you choose (Cloud Functions can call it).
+
+---
+
+# 2. Firestore data model (collections, documents, fields)
+
+All timestamps are ISO / Firestore `Timestamp`. Use consistent field names (camelCase). Use `id` only where needed; Firestore doc id can be used.
+
+## Top-level collections
+
+* `users/{userId}`
+* `gamenights/{gamenightId}`
+* `globalGames/{globalGameId}` *(optional: canonical game entries — not required for MVP — skip unless needed)*
+
+### users/{userId}
+
+Example document:
+
+```json
+{
+  "username": "erikn",
+  "fullName": "Erik Nichols",
+  "email": "erik@example.com",
+  "avatarRef": "users/avatars/<userId>.jpg", // Cloud Storage path or null
+  "homeAddress": {
+    "label": "Erik Home",
+    "addressString": "123 Main St, Austin, TX",
+    "lat": 30.2672,
+    "lng": -97.7431
+  },
+  "createdAt": "<timestamp>",
+  "lastSeenAt": "<timestamp>"
+}
+```
+
+Subcollections:
+
+* `library/{gameId}` — a user's personal library of games (documents with same structure as gamenight games; can be copied/shared).
+
+### gamenights/{gamenightId}
+
+Example:
+
+```json
+{
+  "title": "Saturday Board Night",
+  "adminIds": ["uid1", "uid2"],
+  "memberIds": ["uid1","uid2","uid3"],
+  "recurrence": {
+    "freq": "weekly",
+    "weekday": "Saturday",
+    "time": "19:00" // local time (HH:mm)
+  },
+  "defaultLocationId": "location_home_1",
+  "createdAt": "<timestamp>",
+  "settings": {
+    "minPlayers": 2,
+    "maxPlayers": 8,
+    "autoRemoveBelowRating": 2.0 // admin threshold
+  }
+}
+```
+
+Subcollections:
+
+* `games/{gameId}` — games available to that gamenight (owned/shared)
+* `events/{eventId}` — instances (one per occurrence or scheduled event)
+* `locations/{locationId}` — saved locations (home, common places)
+
+### gamenights/{gamenightId}/games/{gameId}
+
+Game document example:
+
+```json
+{
+  "title": "Codenames",
+  "ownerId": "uid3",
+  "boxImageRef": "gamenights/<gid>/games/<gameId>/box.jpg",
+  "ruleImageRefs": [
+    "gamenights/<gid>/games/<gameId>/rules/page1.jpg",
+    "gamenights/<gid>/games/<gameId>/rules/page2.jpg"
+  ],
+  "minPlayers": 2,
+  "maxPlayers": 8,
+  "isTeamGame": true,
+  "ruleText": null,         // filled by AI pipeline (full text)
+  "ruleSummary": null,      // filled by AI pipeline
+  "audioRef": null,         // Cloud Storage path to TTS mp3/ogg
+  "ratingAvg": 4.2,
+  "ratingCount": 12,
+  "probabilityScore": 5,
+  "removed": false,
+  "createdAt": "<timestamp>"
+}
+```
+
+### gamenights/{gamenightId}/events/{eventId}
+
+Event document (one per scheduled occurrence — can be created in advance or at runtime):
+
+```json
+{
+  "scheduledAt": "<timestamp>",  // event datetime
+  "locationId": "location_home_1",
+  "state": "pending",  // states: pending, approved, notified, complete, cancelled
+  "selectedGameId": null,
+  "createdAt": "<timestamp>"
+}
+```
+
+Subcollections:
+
+* `rsvps/{userId}` — RSVP documents
+* `ruleQueries/{queryId}` — in-event Q&A log (shared among members)
+* `ratings/{userId}` — post-game rating
+
+### gamenights/{gamenightId}/events/{eventId}/rsvps/{userId}
+
+```json
+{
+  "status": "in", // 'in' | 'out' | 'unknown'
+  "respondedAt": "<timestamp>",
+  "comment": "I might be late"
+}
+```
+
+### gamenights/{gamenightId}/events/{eventId}/ruleQueries/{queryId}
+
+```json
+{
+  "userId": "uid3",
+  "question": "How many spies need to be found to win?",
+  "answer": "Team X wins when they identify all 8 agents.",
+  "sourceExcerpt": "Rule page 3, 'win condition' section",
+  "createdAt": "<timestamp>"
+}
+```
+
+### gamenights/{gamenightId}/locations/{locationId}
+
+```json
+{
+  "label": "Melissa's House",
+  "addressString": "456 Oaks Dr, Austin, TX",
+  "lat": 30.2,
+  "lng": -97.8,
+  "ownerId": "uid1" // optional
+}
+```
+
+---
+
+# 3. Firebase Storage layout
+
+Store binary assets under structured folders:
+
+* `users/avatars/<userId>.jpg`
+* `gamenights/<gamenightId>/games/<gameId>/box.jpg`
+* `gamenights/<gamenightId>/games/<gameId>/rules/page_<n>.jpg`
+* `gamenights/<gamenightId>/games/<gameId>/audio/summary_v1.mp3`
+* `temp/ocr/<fn>` for temporary OCR uploads (clean up after use)
+
+Set Storage security rules to only allow reads if user is member of gamenight or authenticated with appropriate claims; functions can create signed URLs.
+
+---
+
+# 4. Cloud Functions (API endpoints and responsibilities)
+
+Functions run server-side in TypeScript. Each function must validate auth and permissions.
+
+## Function list (suggested names)
+
+1. `createGameNight` (callable) — create gamenight document (validate admins).
+2. `inviteMember` (callable) — add a user to `memberIds` or create pending invite.
+3. `shareGameToGamenight` (callable) — copy/attach a user library game to gamenight; uploads images stored in Storage; initial probabilityScore default = 1.
+4. `approveEvent` (https callable) — **admin action**: approve a scheduled event. This:
+
+   * Validates admin
+   * Runs weighted selection algorithm (selectGame)
+   * If selected game has null `ruleText` or `ruleSummary`, triggers AI pipeline (see below).
+   * Writes `selectedGameId` into event doc and `state = approved`
+   * Sends push notifications to members
+5. `selectGame` (internal) — picks weighted random game; returns selected gameId
+6. `runAiPipelineForGame` (internal) — chain: OCR → OpenAI extraction → OpenAI summary → ElevenLabs TTS → persist `ruleText` `ruleSummary` `audioRef`
+7. `askRuleQuestion` (https callable) — user asks a question during event; server uses `ruleText` / summary as context and calls OpenAI to answer and saves Q&A in `ruleQueries`.
+8. `generateAudio` (callable) — regenerate audio for a given ruleSummary (admin only).
+9. `updateRatings` (callable) — after event, collect ratings and adjust probabilityScores.
+10. `sendPush` (internal) — helper to send FCM messages to tokens (or topics) with consistent payload.
+11. `cleanupTempFiles` (scheduled) — remove temp OCR uploads older than N days.
+12. `dailyCheck` (scheduled optional) — if you want server-side scheduling; not necessary if admin opens app to approve.
+
+### Example: `approveEvent` flow (pseudocode)
+
+```ts
+export const approveEvent = functions.https.onCall(async (data, context) => {
+  const { gamenightId, eventId } = data;
+  const uid = context.auth.uid;
+  checkAdmin(uid, gamenightId); // throw if not admin
+
+  const eventDoc = await db.collection('gamenights').doc(gamenightId).collection('events').doc(eventId).get();
+  if (!eventDoc.exists) throw 'not found'
+  const event = eventDoc.data();
+
+  // 1) select game
+  const selectedGameId = await selectGame(gamenightId);
+
+  // 2) update event
+  await eventDoc.ref.update({ selectedGameId, state: 'approved' });
+
+  // 3) ensure rules exist; run pipeline if needed
+  const gameRef = db.collection('gamenights').doc(gamenightId).collection('games').doc(selectedGameId);
+  const game = (await gameRef.get()).data();
+  if (!game.ruleText || !game.ruleSummary || !game.audioRef) {
+    await runAiPipelineForGame(gamenightId, selectedGameId);
+  }
+
+  // 4) notify users via FCM
+  await sendPushToMembers(gamenightId, {
+    title: `Game selected: ${game.title}`,
+    body: `Open the app to view rules & RSVP`,
+    data: { gamenightId, eventId, selectedGameId }
+  });
+
+  return { selectedGameId };
+});
+```
+
+---
+
+# 5. AI pipeline details & prompts
+
+All AI calls occur server-side in Cloud Functions. Use environment variables:
+
+* `OPENAI_API_KEY`
+* `ELEVENLABS_API_KEY`
+
+### OCR
+
+* Use Google Cloud Vision API from Cloud Functions.
+* Steps:
+
+  1. Download rule images from Storage (or accept upload).
+  2. Run OCR per page and concatenate in correct page order with separators like `---PAGE N---`.
+  3. Perform light cleanup (remove obvious image artifacts, repeated headers, fix line breaks).
+  4. Store raw OCR text temporarily and final `ruleText` in Firestore.
+
+### OpenAI rule extraction (GPT-4o / gpt-4o-mini / turbo)
+
+**System prompt (short):**
+
+```
+You are an assistant that converts raw OCR text of a board game rulebook into a clean, structured, and authoritative rules document for new players. Output only the JSON with keys: {title, setup, components, turnFlow, specialRules, winCondition, examples, clarifyingQuestions}. Keep it accurate. If text is ambiguous, make conservative assumptions and list them in clarifyingQuestions.
+```
+
+**User content:**
+
+```
+Game title: <TITLE>
+OCR text: <full OCR text>
+```
+
+**Expected assistant output:** JSON with `ruleText` sections. Save as `ruleText`.
+
+### OpenAI summary prompt
+
+**System prompt:**
+
+```
+You are an assistant that produces a concise spoken summary of game rules for a casual audience. The summary must be 60-180 seconds long when read at normal pace, include Setup, Basic Turn/Flow, and Win Condition. Do NOT add commentary, jokes, or extra rules. Output plain text suitable for audio TTS.
+```
+
+**Input:** ruleText
+**Output:** `ruleSummary` (plain text)
+
+### In-game Q&A prompt
+
+When user asks a question during event, call OpenAI with:
+
+* System: `You are a rules assistant. Answer using only the provided ruleText. If the ruleText doesn't contain the answer, say "Not in rulebook — consider asking the group." Keep answers short and precise. Provide references to the section if possible.`
+* Provide most relevant ruleText (prefer chunking / embeddings — see below).
+* User message: the question.
+
+### TTS (ElevenLabs)
+
+* Use `ruleSummary` as input.
+* Voice: admin choice or default voice.
+* Generate mp3/ogg -> store in Storage path `gamenights/<gid>/games/<gameId>/audio/summary_v1.mp3`.
+* Return `audioRef` (public or secured signed URL).
+
+### Embeddings & chunking (for long rulebooks)
+
+* If `ruleText` > token limit, split into 500-1500 token chunks, create embeddings (OpenAI embeddings or other), store embeddings in Firestore subcollection or memory cache (or use a small vector DB). For `askRuleQuestion`, find top-k chunks and supply only those to the model for context — reduces cost and increases accuracy.
+
+---
+
+# 6. Weighted random selection algorithm
+
+Each game has `probabilityScore` (integer >= 1). Selection:
+
+1. Collect available games: `WHERE removed == false`
+2. Compute `total = sum(probabilityScore for each game)`
+3. Generate random float `r = random() * total`
+4. Iterate games summing `s += game.probabilityScore` until `s >= r` -> select that game.
+
+**JS pseudocode:**
+
+```js
+function weightedRandomSelect(games) {
+  const total = games.reduce((a,g) => a + g.probabilityScore, 0);
+  let r = Math.random() * total;
+  let s = 0;
+  for (const g of games) {
+    s += g.probabilityScore;
+    if (s >= r) return g;
+  }
+}
+```
+
+**After event rating update algorithm**:
+
+* For each non-played available game: `probabilityScore += 1`
+* Played game: `probabilityScore = Math.max(1, Math.round(ratingAvg * 2))`
+* If `ratingAvg < gamenight.settings.autoRemoveBelowRating` -> set `removed = true`
+
+Admins can manually set `probabilityScore` (and `adminOverrideScore` overrides computed score).
+
+---
+
+# 7. Firestore security rules (starter snippets)
+
+These are *examples* — test extensively.
+
+```js
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // USERS: users can read public fields, write own profile
+    match /users/{userId} {
+      allow read: if request.auth != null;
+      allow create: if request.auth.uid == userId;
+      allow update: if request.auth.uid == userId &&
+        !(request.resource.data.keys().hasAny(['username']) && request.resource.data.username != resource.data.username); // prevent username change
+    }
+
+    // GAMENIGHTS
+    match /gamenights/{gamenightId} {
+      allow read: if request.auth != null && resource.data.memberIds.hasAny([request.auth.uid]);
+      allow create: if request.auth != null;
+      allow update: if request.auth != null && resource.data.adminIds.hasAny([request.auth.uid]);
+
+      // Games subcollection rules
+      match /gamenights/{gamenightId}/games/{gameId} {
+        allow read: if request.auth != null && get(/databases/$(database)/documents/gamenights/$(gamenightId)).data.memberIds.hasAny([request.auth.uid]);
+        allow create: if request.auth != null && get(/databases/$(database)/documents/gamenights/$(gamenightId)).data.memberIds.hasAny([request.auth.uid]); // members can add games
+        allow update: if request.auth != null && get(/databases/$(database)/documents/gamenights/$(gamenightId)).data.adminIds.hasAny([request.auth.uid]); // only admins can update most fields
+      }
+
+      // Events subcollection
+      match /gamenights/{gamenightId}/events/{eventId} {
+        allow read: if request.auth != null && get(/databases/$(database)/documents/gamenights/$(gamenightId)).data.memberIds.hasAny([request.auth.uid]);
+        allow create: if request.auth != null && get(/databases/$(database)/documents/gamenights/$(gamenightId)).data.adminIds.hasAny([request.auth.uid]);
+        allow update: if request.auth != null && (
+          // admins can update event state
+          get(/databases/$(database)/documents/gamenights/$(gamenightId)).data.adminIds.hasAny([request.auth.uid])
+          // members can RSVP
+          || (request.resource.data.keys().hasOnly(['rsvps']) && get(/databases/$(database)/documents/gamenights/$(gamenightId)).data.memberIds.hasAny([request.auth.uid]))
+        );
+      }
+    }
+  }
+}
+```
+
+Also lock down Cloud Storage with similar rules: allow access only to authenticated users who are members of the gamenight or allow signed URLs generated by Cloud Functions.
+
+---
+
+# 8. Flutter client responsibilities & flows
+
+### Key screens
+
+* Auth (email, Google, Apple)
+* Profile (view/edit except username)
+* Gamennight list (joined and invited)
+* Gamennight detail (admins, games, upcoming events, locations)
+* Create / edit gamenight
+* Personal library (add game)
+* Add game to gamenight (share/copy)
+* Upcoming event screen (selected game card, images, play audio, rule summary, ask question, RSVP buttons)
+* Admin approval modal (approve selected game, edit location/time, approve)
+
+### Offline behavior
+
+* Use local SQLite to cache next upcoming event (`events`), selected game `ruleSummary`, and `audio` for last N items.
+* Allow read-only access offline; require network for approval, AI operations, uploads, and notifications.
+* Sync: on app foreground, sync local cache with Firestore (merge strategy: server wins for most fields).
+
+### File uploads
+
+* Upload images to Storage via Firebase SDK; store temporary upload references in user library and then attach to gamenight.
+* For multi-page rule images, include UI to reorder pages before upload.
+
+### Push tokens
+
+* Client registers FCM token with `users/{userId}.fcmTokens[]` (or `tokens/{token}` collection). Cloud Functions uses these tokens to send direct pushes.
+
+### Permissions
+
+* Request camera & photo library permissions for image capture & upload.
+* Allow microphone only if you plan on integrating voice notes (not required).
+
+---
+
+# 9. API request/response examples (Cloud Functions)
+
+### `askRuleQuestion` (callable)
+
+**Request:**
+
+```json
+{
+  "gamenightId": "gid",
+  "eventId": "eid",
+  "question": "How do ties get resolved?"
+}
+```
+
+**Server logic:**
+
+* Validate requester is member of gamenight and event ongoing.
+* Load `ruleText` or embed-chunks.
+* Call OpenAI with prompt + context; return `answer`.
+* Save Q&A in event `ruleQueries`.
+
+**Response:**
+
+```json
+{
+  "answer": "According to Rule section 'Tie Breakers', ties are broken by ...",
+  "queryId": "q_123"
+}
+```
+
+---
+
+# 10. Firestore indexes
+
+Add composite indexes to support queries you’ll use:
+
+* `gamenights` by `memberIds` to find user’s gamenights (array-contains).
+* `gamenights/{gid}/games` by `probabilityScore` for selection (client may read all and server handles selection).
+* `gamenights/{gid}/events` by `scheduledAt` (order upcoming).
+* `users` by `username` for search.
+
+---
+
+# 11. Monitoring, logging & cost control
+
+### Monitoring
+
+* Enable Firebase Crashlytics (client) and Google Cloud Logging (Cloud Functions).
+* Log AI pipeline start/end times, token usage (if available from provider), OCR errors, and audio generation results.
+* Track FCM send success/failures.
+
+### Cost control
+
+* Cache ruleText/ruleSummary/audio — do not re-run pipeline unless images changed or admin requests regeneration.
+* Limit automatic regenerations; require admin confirmation to re-run.
+* Implement usage caps per gamenight or user if you plan to open it later.
+* Use embeddings for Q&A to minimize model prompt size and cost.
+
+---
+
+# 12. CI/CD & deployments
+
+* Use Github (or GitLab). Use GitHub Actions to:
+
+  * Lint & run unit tests for Cloud Functions and Flutter.
+  * Run TypeScript compile and tests for Cloud Functions.
+  * Deploy Cloud Functions via `firebase-tools` only from `main` branch.
+  * Publish Flutter builds to TestFlight and Google Play internal testing tracks.
+
+---
+
+# 13. Security & privacy considerations
+
+* Never expose OpenAI or ElevenLabs keys in client. All calls must go through server functions.
+* Use Firestore rules to prevent unauthorized read/writes.
+* Audio and rule text might be copyrighted (rule books). Since this is family-internal initially, it's low-risk — but if you publicize the app:
+
+  * Consider copyright implications of extracting and distributing full rule texts. Option: store ruleText only for in-app use and require a user-confirmation that they have rights/own the rule book.
+  * Offer an opt-out: let owners mark rules as non-sharable (private).
+* Prompt users on upload that they should only upload images they have rights to.
+* Consider data retention policy (how long to store OCR, audio). Provide ability to delete a gamenight and all assets.
+
+---
+
+# 14. Testing & acceptance criteria (per feature)
+
+1. **Authentication**
+
+   * Tests: Create account with email; sign-in with Google/Apple (on device); profile created in Firestore.
+   * Acceptance: User logged in; Firestore `users/{uid}` exists.
+
+2. **Create gamenight & invite**
+
+   * Tests: Create gamenight, add members, verify `memberIds` updated and invited users see gamenight.
+   * Acceptance: Invited users get notification and join.
+
+3. **Add game & images**
+
+   * Tests: Upload box image + 3 rule pages; reorder pages; store Storage refs and DB metadata.
+   * Acceptance: Images visible in gamenight game detail and retrievable.
+
+4. **Admin approval / selectGame**
+
+   * Tests: Admin taps approve; server selects weighted random game; event updated with selectedGameId.
+   * Acceptance: `events/{eventId}.selectedGameId` set and members receive push.
+
+5. **AI pipeline**
+
+   * Tests: run pipeline for uploaded rule images -> `ruleText`, `ruleSummary`, `audioRef` present and audio playable.
+   * Acceptance: Audio plays without blocking UI; summary length ~60-180s.
+
+6. **RSVP & notifications**
+
+   * Tests: Member taps "I'm In"; `rsvps/{uid}` created; admin receives push.
+   * Acceptance: RSVP visible to all members and admins.
+
+7. **In-event Q&A**
+
+   * Tests: User asks question; `ruleQueries` entry created and answer returned within X seconds.
+   * Acceptance: Answer is relevant and interprets ruleText.
+
+8. **Rating & probability**
+
+   * Tests: After ratings input, `probabilityScore` updated per algorithm; played game score reset; other games incremented.
+   * Acceptance: Weighted selection behavior changes accordingly.
+
+---
+
+# 15. Implementation roadmap (phased)
+
+**Phase 0 — Setup (1-2 days)**
+
+* Firebase project, Authentication providers, Firestore rules baseline, Cloud Storage bucket.
+* Flutter skeleton with auth flows and basic UI navigation.
+
+**Phase 1 — Core (2–3 weeks)**
+
+* Personal library add-game, gamenight creation/invite, share-to-gamenight, images upload.
+* Admin create events & approve flow (server selection), push notifications.
+* Cloud Function `selectGame`.
+
+**Phase 2 — AI workflow (2–3 weeks)**
+
+* Implement OCR + OpenAI extraction + summary + ElevenLabs TTS.
+* Hook pipeline into `approveEvent`.
+* Build rule viewer UI with audio playback.
+
+**Phase 3 — In-event + post-game (1–2 weeks)**
+
+* In-event Q&A, shared chat log for queries, RSVP flow, rating UI, probability updates.
+
+**Phase 4 — polish & ops (2–3 weeks)**
+
+* Offline caching, error handling, UI polish, settings, admin controls, tests, Beta release.
+
+---
+
+# 16. Sample code snippets
+
+### Weighted selection (Node.js)
+
+```js
+function weightedRandomSelect(games) {
+  const total = games.reduce((acc, g) => acc + (g.probabilityScore || 1), 0);
+  let r = Math.random() * total;
+  for (const g of games) {
+    r -= (g.probabilityScore || 1);
+    if (r <= 0) return g;
+  }
+  return games[games.length - 1];
+}
+```
+
+### OpenAI prompt (rule extraction) — example
+
+```
+System: You convert OCR text to a clean JSON rules document...
+User: { "title": "Codenames", "ocrText": "...." }
+```
+
+---
+
+# 17. Operational notes, scaling & next steps
+
+* For family-only MVP, Firebase + limited Cloud Function usage will be cheap. Track token usage.
+* When scaling (if you publish), consider migrating to:
+
+  * Vector DB for embeddings (e.g., Pinecone or self-hosted Milvus) for Q&A scalability.
+  * Postgres (Supabase) if you prefer SQL capabilities.
+  * Rate-limiting and paid tiers if AI calls grow.
+
+---
+
+# 18. Deliverables I can produce next (pick one)
+
+* Full Firestore rules file ready-to-deploy (with tests).
+* Cloud Function TypeScript starter code for `approveEvent`, `runAiPipelineForGame`, and `askRuleQuestion`.
+* Flutter screen-by-screen UI spec + component library and a starter template (routes, state management suggestion: Riverpod or Bloc).
+* Cursor-ready tickets (small tasks with acceptance criteria) for each roadmap item.
+
+Tell me **which deliverable** you want next and I’ll generate it immediately.

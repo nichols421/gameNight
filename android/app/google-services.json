@@ -1,0 +1,29 @@
+{
+  "project_info": {
+    "project_number": "281871349531",
+    "project_id": "game-night-c4bc9",
+    "storage_bucket": "game-night-c4bc9.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:281871349531:android:b65bb3147ce99b7e4385be",
+        "android_client_info": {
+          "package_name": "net.nychols.GameNight.game_night"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyCBb3lvc-KOVfuZyShWpmXFL26O9qbZLM4"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}

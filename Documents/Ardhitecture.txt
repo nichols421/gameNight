@@ -1,0 +1,195 @@
+Nice — this is a great set of decisions. I’ll convert those choices into a concrete recommendation for a tech stack, data model, backend architecture, AI/workflow design, and an MVP task list you can start building immediately. I’ll also include the probability algorithm, where to run AI calls, push/notifications flow, and a suggested release roadmap for your family MVP.
+
+# Recommendation (high level)
+
+**Stack (recommended)**
+
+* Client: **Flutter** (single codebase for Android + iOS) — you already have Flutter experience and it maps well to mobile UI + camera + native intents.
+* Auth & realtime + storage: **Firebase** (Authentication, Firestore, Cloud Storage, FCM) — fast to prototype, built-in push, and easy to secure with rules.
+* Backend for AI and complex server-side jobs: **Firebase Cloud Functions** (Node.js / TypeScript) — mediates calls to OpenAI & ElevenLabs, performs scheduled tasks, and protects API keys.
+* Optional local cache / offline: **SQLite (sqflite)** on-device for offline reads of upcoming event, local pictures, and quick access. Sync with Firestore when online.
+* Audio & TTS: **ElevenLabs** (TTS) for voice generation (you chose this). Cloud Function will call ElevenLabs and store generated audio in Cloud Storage.
+* AI text: **OpenAI (GPT-4o or Turbo)** for rule extraction & summaries, routed through Cloud Functions.
+* Maps: open device maps using URL intent (Google Maps or Apple Maps) when location selected.
+
+Why this stack? Rapid MVP speed, integrated push, secure server-side AI calls, and simple scaling for small family use; can migrate to a more traditional backend (Postgres, supabase, etc.) later if you outgrow Firebase.
+
+---
+
+# Core architecture & flow (concise)
+
+1. **User signs up** (Firebase Auth: Email/Password + Apple + Google). Profile stored in `users` collection (Firestore) — avatar image in Cloud Storage if uploaded.
+2. **Create Game Night** (admin): creates a `gamenights` doc with schedule recurrence, default location(s), member list (user ids), admin list. Invitees receive FCM push; accepting updates the `members` subcollection.
+3. **Games & libraries**: each user has a `personal_library` collection. Games shared to a game night are copied (or reference with ownerId) into `gamenights/{gid}/games`. Each game document contains metadata, ownerId, images (storage refs), rating, probabilityScore, ruleText (nullable), ruleSummary (nullable), audioRef (nullable).
+4. **Two days before event**: admin opens app and approves event (per your choice). On approval the client calls a Cloud Function endpoint that selects a game (random weighted by probabilityScore) and triggers rule extraction/workflow if needed. Alternatively, you can run a scheduled Cloud Function to mark upcoming events, but you decided admin approval is the trigger — so selection happens server-side on that trigger.
+5. **AI pipeline** (Cloud Function):
+
+   * If `ruleText` is missing: download rule images from Cloud Storage, send images to OCR (either built-in vision OCR or an OCR API) to get text, then call OpenAI with the rules text to convert to a normalized textual representation and a summary.
+   * Save `ruleText` and `ruleSummary` in Firestore.
+   * Call ElevenLabs (TTS) to generate audio from `ruleSummary`. Store audio in Cloud Storage and save `audioRef`.
+6. **Notify users** (FCM): notify members that the game is selected (with box image URL + link to event view). Members can open and see images, summary, play audio (stream from Cloud Storage).
+7. **RSVP**: each member selects “I’m In” or “Not this time” — writes to `gamenights/{gid}/events/{eventId}/rsvps/{userid}` and triggers notification to admins.
+8. **During game**: in-event chat-like `ruleQueries` logs: users ask a question → client sends question to Cloud Function → Cloud Function queries OpenAI with the relevant `ruleText` as context (and optionally the `ruleSummary`) and returns an answer. Save the Q&A to `ruleQueries` collection so all members see it like a group chat.
+9. **After game**: users rate (1-5) in `eventRatings`. Admin declares winners. Update game ratings and probability scores per algorithm below.
+
+---
+
+# Firestore data model (recommended collections & key fields)
+
+(Use document IDs where indicated)
+
+* `users/{userId}`
+
+  * username, fullName, avatarRef, email, homeAddress {lat,lng,addressString}, createdAt
+  * `personal_library/{gameId}` as subcollection or separate top-level `gamesOwned` collection
+* `gamenights/{gamenightId}`
+
+  * title, adminIds[], memberIds[], recurrence (cron-like: weekday + time), defaultLocationId, createdAt
+  * subcollections: `games/{gameId}`, `events/{eventId}`, `locations/{locationId}`
+* `gamenights/{id}/games/{gameId}`
+
+  * title, ownerId, boxImageRef, ruleImageRefs[], numberOfPlayersMin, numberOfPlayersMax, isTeamGame (bool), ruleText, ruleSummary, audioRef, ratingAvg, ratingCount, probabilityScore, removed (bool)
+* `gamenights/{id}/events/{eventId}`
+
+  * scheduledAt (datetime), locationId, selectedGameId, state (pending/approved/notified/complete), createdAt
+  * subcollections: `rsvps/{userId}` {status, respondedAt}, `ruleQueries/{queryId}` {userId, question, answer, createdAt}, `ratings/{userId}` {stars, comment}
+* `leaderboards/{gamenightId}` or `gamenights/{id}/leaderboard` derived from event winners/points
+
+Store large blobs (images, audio) in Cloud Storage and reference them with secure download URLs (signed or rules-managed).
+
+---
+
+# Security & privacy rules (high level)
+
+* Use Firebase Auth and Firestore Security Rules:
+
+  * Only allow writes to user’s own profile except avatar updates with rules.
+  * Only admins can add/remove other users and change game night settings.
+  * RSVP writes allowed only for members of that game night.
+  * Rule text, summaries, audio generation endpoints restricted to Cloud Functions to protect API keys.
+* Prevent direct client access to ElevenLabs/OpenAI keys — all AI calls go via server functions.
+
+---
+
+# AI pipeline details & prompts (concise)
+
+* **OCR**: use Google Cloud Vision OCR (or a client-side OCR library if preferred) to extract text from rule images. Clean and concatenate pages in order.
+* **OpenAI rule extraction**:
+
+  * Prompt: “Extract and normalize the rules from this raw OCR text for the board game *<title>*. Produce a clear, step-by-step rules document suitable for a new player. If rules are ambiguous, list clarifying questions.”
+  * Store result as `ruleText`.
+* **OpenAI summary**:
+
+  * Prompt: “Create a concise rules summary for <title> suitable to be read in 1–3 minutes, focusing on setup, turn flow, win condition.”
+  * Save as `ruleSummary`.
+* **ElevenLabs TTS**:
+
+  * Use `ruleSummary` as source. Generate .mp3 or .ogg and save to Cloud Storage.
+* **In-game Q&A**:
+
+  * Context: send `ruleText` (or most relevant excerpt limited by token size) + user question. Use system prompt to constrain answers to the rules and to cite rule sections if applicable.
+
+Notes: consider chunking/embedding rules for more efficient in-game Q&A if rules are long — use embeddings + similarity retrieval to send only the relevant chunks.
+
+---
+
+# Probability / rating algorithm
+
+* Each game has `probabilityScore` (integer).
+* After a game is played:
+
+  * All other available games: `probabilityScore += 1`
+  * Played game: `probabilityScore = max(1, round(ratingAvg * 2))` (ratingAvg in [1..5]); you can tweak scaling.
+* Weighted random selection: pick a random number in [0, sum(scores)) and select game proportional to scores.
+* Admin-editable override: store `adminOverrideScore` (nullable) — if present, use that instead of computed `probabilityScore`.
+* Removal: if `ratingAvg < adminThreshold` remove (set `removed=true`) from `games` in the gamenight.
+
+---
+
+# Notifications & scheduling choices explained
+
+* You want admin approval to trigger selection & notifications. Implementation:
+
+  * Admin opens app before event → client displays proposed selection and location → admin taps **Approve**.
+  * Client calls Cloud Function `approveEvent(gamenightId, eventId, adminId)` which:
+
+    * Checks admin privileges, runs selection, triggers AI pipeline (if needed), writes selectedGameId to event doc, generates notification payload, and sends FCM push to members.
+* Push notifications use **FCM** for Android and APNs for iOS through Firebase.
+
+---
+
+# Offline considerations
+
+* Cache next upcoming `event` data (game summary text, audio download cached) in SQLite and local storage for audio and images. Allow admins to approve while offline? Better to require network for approval (so AI & notifications work).
+
+---
+
+# Cost & rate considerations
+
+* AI (OpenAI + ElevenLabs) and OCR calls cost money — route through Cloud Functions and be mindful of:
+
+  * Limiting re-generation (cache results).
+  * Debounce repeated requests.
+  * Optional “regenerate audio” button for admins to re-create if voice changes; otherwise reuse existing audio.
+* For family MVP, costs will be small; if you later scale, consider usage caps and billing alerts.
+
+---
+
+# Suggested MVP scope (minimal to delight family)
+
+**MVP v1** (target):
+
+1. Auth (Email + Apple + Google) & basic profile (avatar upload/preset).
+2. Create / join gamenight; admin invites members.
+3. Personal library + ability to share a game to gamenight (upload box image + rule images + metadata).
+4. Admin schedule/recurrence + per-event approval flow.
+5. Admin-triggered weighted random game selection (server-side) and push notifications.
+6. Rule extraction (OCR → OpenAI) and summary; store ruleText & ruleSummary.
+7. Audio generation via ElevenLabs (stream/play in app).
+8. RSVP “I’m In” / “Not this time” and admin notifications.
+9. Post-game rating and simple leaderboard.
+10. In-event rule Q&A (OpenAI) with shared chat-like log.
+
+**Defer to v2**: advanced probability tuning UI, manual game imports from databases, payment/subscription, embedding-authoritative edits of AI answers, advanced map integration beyond opening native maps.
+
+---
+
+# Concrete next tasks (small, testable) — 2-week sprint oriented
+
+1. **Project skeleton (Flutter)** — screens: login, profile, gamenights list, gamenight detail, create game, event page, rule viewer. (Test: can navigate between screens).
+2. **Firebase setup** — Auth + Firestore rules skeleton + Cloud Storage bucket. (Test: create user, profile created in Firestore).
+3. **Personal library add-game** — UI to add game (title, players, team flag, upload images). Save to `users/{id}/library`. (Test: images upload, metadata in Firestore).
+4. **Create gamenight & invite flow** — create gamenight doc, invite users (add email or existing user). (Test: invites show in invited user’s UI).
+5. **Admin event approval + weighted selection function** — Cloud Function to select random game by probabilityScore and write `selectedGameId`. (Test: selection logic unit tests and manual run).
+6. **AI pipeline prototype** — Cloud Function that takes rule images, runs OCR, calls OpenAI to produce `ruleText` and `ruleSummary`. Save to Firestore. (Test: run with an uploaded rulebook and check saved summary).
+7. **TTS integration** — Cloud Function calls ElevenLabs to generate audio for summary and stores audio in Cloud Storage. (Test: playback in app).
+8. **RSVP & notifications** — client RSVP, FCM push sending on selection and on RSVP updates. (Test: device receives push; admin gets notified).
+9. **In-event Q&A** — Cloud Function that queries OpenAI with ruleText and returns answer; persist queries to `ruleQueries`. (Test: ask a few questions and view logs).
+10. **Rating & probability update** — post-game API that updates ratings and resets probabilityScore. (Test: simulate ratings update and see probability changes).
+
+I can convert each of those tasks into **Cursor prompts** or actionable tickets with acceptance criteria and sample test cases if you want — one ticket per task.
+
+---
+
+# UX / screens to prioritize
+
+* Gameroom dashboard (next event + selected game card)
+* Game detail (box image, rule images, summary text, play audio button)
+* Admin event approval modal (show suggested game + edit location/time + approve)
+* In-event “Ask rules” chat UI (shared among members)
+* Library & share-to-gamenight flow (owner flag + share button)
+
+---
+
+# Gotchas & suggestions
+
+* **OCR quality** — photos of old rulebooks can be noisy; ensure multi-page ordering UI and let users edit OCR before generating summary.
+* **Token limits** — large rulebooks may exceed OpenAI prompt size; use chunking + embeddings for Q&A.
+* **Privacy** — store audio and rule text in private buckets and use secure access (signed URLs or authenticated downloads).
+* **Costs** — cache all AI results and avoid re-generating automatically; provide a “regenerate” button for admins.
+
+---
+
+If you want, next I can:
+
+
